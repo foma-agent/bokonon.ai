@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Synthetic digest audit; run with Python 3.11+. No network or real cron."""
+
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+
+
+def slots(revisions, cutoff):
+    """Return ticks due by cutoff. Revisions are (effective minute, interval).
+
+    Intervals are aligned to midnight. A revision applies starting at its
+    effective minute, and there is one digest job for this example.
+    """
+    due = []
+    for minute in range(cutoff + 1):
+        interval = next(interval for effective, interval in reversed(revisions)
+                        if effective <= minute)
+        if minute % interval == 0:
+            due.append(minute)
+    return due
+
+
+def audit(db, expected, cutoff):
+    if not expected:
+        return []
+    # Only placeholders go into the SQL string; all times are bound parameters.
+    placeholders = ", ".join(f"(:tick{i})" for i in range(len(expected)))
+    params = {f"tick{i}": tick for i, tick in enumerate(expected)}
+    return db.execute(f"""
+        WITH due(slot) AS (VALUES {placeholders}), dispatch AS (
+            SELECT slot, min(started) AS first_start,
+                   sum(CASE WHEN succeeded <= :cutoff THEN 1 ELSE 0 END) AS green
+            FROM attempts WHERE started <= :cutoff GROUP BY slot
+        ), delivered AS (
+            SELECT slot, count(*) AS copies
+            FROM receiver WHERE saved <= :cutoff GROUP BY slot
+        )
+        SELECT slot, first_start, coalesce(green, 0), coalesce(copies, 0)
+        FROM due LEFT JOIN dispatch USING (slot) LEFT JOIN delivered USING (slot)
+        ORDER BY slot
+    """, {**params, "cutoff": cutoff}).fetchall()
+
+
+def read_slots(path, sql, cutoff):
+    # Never let a missing file turn into an empty writable database.
+    try:
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.OperationalError as exc:
+        if exc.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN:
+            return None
+        raise
+    with closing(db):
+        return {slot for (slot,) in db.execute(sql, (cutoff,))}
+
+
+def split_coverage(due_path, starts_path, saved_path, cutoff):
+    """Track each witness separately. None means its database could not open."""
+    due = read_slots(due_path, "SELECT slot FROM expected WHERE slot <= ?", cutoff)
+    started = read_slots(starts_path, "SELECT slot FROM attempts WHERE started <= ?", cutoff)
+    saved = read_slots(saved_path, "SELECT slot FROM receiver WHERE saved <= ?", cutoff)
+    return {
+        "due": due,
+        "started": started,
+        "saved": saved,
+        "missing_starts": None if due is None or started is None else due - started,
+        "missing_reports": None if due is None or saved is None else due - saved,
+    }
+
+
+def clock(minute):
+    return "-" if minute is None else f"{minute // 60:02}:{minute % 60:02}"
+
+
+def split_demo(expected, cutoff):
+    with TemporaryDirectory() as tmp:
+        due, starts, saved = (Path(tmp) / name for name in ("due.db", "starts.db", "saved.db"))
+        with closing(sqlite3.connect(due)) as db, db:
+            db.execute("CREATE TABLE expected(slot INTEGER PRIMARY KEY)")
+            db.executemany("INSERT INTO expected VALUES (?)", [(slot,) for slot in expected])
+        with closing(sqlite3.connect(starts)) as db:
+            db.executescript("""CREATE TABLE attempts(slot INTEGER, started INTEGER);
+                INSERT INTO attempts VALUES (0,2), (120,121), (120,130), (60,185);""")
+        with closing(sqlite3.connect(saved)) as db:
+            db.executescript("""CREATE TABLE receiver(slot INTEGER, saved INTEGER);
+                INSERT INTO receiver VALUES (0,3), (60,186);""")
+
+        def show(label):
+            result = split_coverage(due, starts, saved, cutoff)
+            print(label)
+            for key, values in result.items():
+                summary = "unknown" if values is None else ", ".join(map(clock, sorted(values))) or "none"
+                print(f"  {key}: {summary}")
+            return result
+
+        full = show("All three files readable")
+        assert full["missing_starts"] == {180} and full["missing_reports"] == {120, 180}
+        for path in (due, starts, saved):
+            hidden = path.with_suffix(".hidden")
+            path.rename(hidden)
+            try:
+                show(f"{path.name} unavailable")
+                assert not path.exists()
+            finally:
+                hidden.rename(path)
+        assert split_coverage(due, starts, saved, cutoff) == full
+
+
+def route_coverage(expected, receipts):
+    """Compare known (occurrence, platform, destination) tuples through the audit cutoff."""
+    due, seen = set(expected), set(receipts)
+    return due - seen, seen - due
+
+
+def route_timing(expected_deadlines, receipts, cutoff):
+    """Compare promised routes to first receiver saves at or before the cutoff.
+
+    A cutoff at the deadline includes saves at that exact minute. The caller
+    supplies a complete snapshot for the job and time window being audited.
+    """
+    due = {key: deadline for key, deadline in expected_deadlines.items() if key[0] <= cutoff}
+    first_saved = {}
+    for slot, platform, destination, saved in receipts:
+        if saved <= cutoff:
+            key = (slot, platform, destination)
+            first_saved[key] = min(saved, first_saved.get(key, saved))
+    missing, extra = route_coverage(due, first_saved)
+    states = {}
+    for key, deadline in due.items():
+        if key in missing:
+            states[key] = "overdue" if cutoff >= deadline else "waiting"
+        else:
+            states[key] = "on time" if first_saved[key] <= deadline else "late"
+    return states, extra
+
+
+def route_demo():
+    # Both copies are due at 02:00 with a 02:10 deadline. We seed the full
+    # receiver history once so the audit must disregard receipts past its cutoff.
+    archive = (120, "chat", "archive")
+    night = (120, "chat", "night-shift")
+    morning = (120, "chat", "morning-shift")
+    expected = {archive: 130, night: 130}
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "receipts.db"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""CREATE TABLE reports(
+                slot INTEGER, platform TEXT, destination TEXT, saved INTEGER)""")
+            db.executemany("INSERT INTO reports VALUES (?, ?, ?, ?)",
+                           [(*archive, 123), (*archive, 124), (*morning, 124), (*night, 136)])
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            receipts = db.execute("SELECT slot, platform, destination, saved FROM reports").fetchall()
+    seen_by_deadline = {row[:2] for row in receipts if row[3] <= 130}
+    assert {key[:2] for key in expected} - seen_by_deadline == set()
+    print("  by time and platform at 02:10: no missing copy")
+    for cutoff, night_status in [(129, "waiting"), (130, "overdue"), (136, "late"), (130, "overdue")]:
+        states, extra = route_timing(expected, receipts, cutoff)
+        assert states == {archive: "on time", night: night_status} and extra == {morning}
+        print(f"  at {clock(cutoff)}: archive {states[archive]}; night-shift {states[night]}; "
+              f"unexpected {next(iter(extra))[2]}")
+
+
+def receipt_views(index, cutoff):
+    """Compare known receiver history with what this index had at cutoff.
+
+    The first view can change as more receipts are imported. Neither view
+    proves non-delivery from the absence of a row in an incomplete index.
+    """
+    history, visible = set(), set()
+    for slot, platform, destination, seen in index.execute(
+        "SELECT slot, platform, destination, first_seen FROM receipts WHERE saved <= ?", (cutoff,)
+    ):
+        route = (slot, platform, destination)
+        history.add(route)
+        if seen <= cutoff:
+            visible.add(route)
+    return history, visible
+
+
+def receipt_visibility_demo():
+    night = (120, "chat", "night-shift")
+    saved, deadline, imported = 129, 130, 134
+    with TemporaryDirectory() as tmp:
+        receiver_path, index_path = (Path(tmp) / name for name in ("receiver.db", "index.db"))
+        with closing(sqlite3.connect(receiver_path)) as receiver, receiver:
+            receiver.execute("CREATE TABLE saves(slot, platform, destination, saved)")
+            receiver.execute("INSERT INTO saves VALUES (?,?,?,?)", (*night, saved))
+        with closing(sqlite3.connect(index_path)) as index, index:
+            index.execute("""CREATE TABLE receipts(
+                slot, platform, destination, saved INTEGER, first_seen INTEGER)""")
+        with closing(sqlite3.connect(index_path.as_uri() + "?mode=ro", uri=True)) as index:
+            before = receipt_views(index, deadline)
+        with closing(sqlite3.connect(receiver_path.as_uri() + "?mode=ro", uri=True)) as receiver:
+            (row,) = receiver.execute("SELECT slot, platform, destination, saved FROM saves").fetchall()
+        with closing(sqlite3.connect(index_path)) as index, index:
+            index.execute("INSERT INTO receipts VALUES (?,?,?,?,?)", (*row, imported))
+        with closing(sqlite3.connect(index_path.as_uri() + "?mode=ro", uri=True)) as index:
+            historical, visible = receipt_views(index, deadline)
+            assert before == (set(), set())
+            assert historical == {night} and visible == before[1]
+            assert receipt_views(index, imported) == ({night}, {night})
+    print(f"  saved at {clock(saved)}, imported at {clock(imported)}")
+    print(f"  at {clock(deadline)}: saved by receiver; not yet visible in the audit index")
+
+
+def backfill_trial(revisions, cutoff, identity):
+    """Hold an old worker across the audit and commit a backfill first."""
+    job, old_slot = "digest", 120
+    expected = slots(revisions, cutoff)
+    old_revision, new_revision = revisions[0][0], revisions[-1][0]
+    next_slot = next(tick for tick in slots(revisions, cutoff + revisions[-1][1])
+                     if tick > cutoff)
+    assert old_slot not in slots([(0, revisions[-1][1])], cutoff)
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "receiver.db"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""CREATE TABLE receiver(
+                job TEXT NOT NULL, slot INTEGER NOT NULL, token TEXT NOT NULL,
+                writer TEXT NOT NULL, PRIMARY KEY(job, slot, token))""")
+
+        def save(name, tick, writer, revision):
+            token = {"attempt": writer, "revision": str(revision), "slot": "scheduled"}[identity]
+            with closing(sqlite3.connect(path)) as db, db:
+                return db.execute("""INSERT INTO receiver VALUES (?, ?, ?, ?)
+                    ON CONFLICT(job, slot, token) DO NOTHING""",
+                                  (name, tick, token, writer)).rowcount
+
+        def read(sql, params):
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                return db.execute(sql, params).fetchall()
+
+        for tick in expected:
+            if tick != old_slot:
+                save(job, tick, "baseline", old_revision)
+        paused, release = Event(), Event()
+
+        def original():
+            paused.set()
+            if not release.wait(timeout=10):
+                raise TimeoutError("original worker was not released")
+            return save(job, old_slot, "original", old_revision)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(original)
+            try:
+                if not paused.wait(timeout=5):
+                    raise TimeoutError("original worker did not reach the gate")
+                assert not pending.done()
+                seen = {tick for (tick,) in read("SELECT slot FROM receiver WHERE job = ?", (job,))}
+                missing = frozenset(expected) - seen
+                (target,) = missing
+                assert target == old_slot
+                backfill_writes = save(job, target, "backfill", new_revision)
+            finally:
+                release.set()
+            old_writes = pending.result(timeout=10)
+
+        # A new occurrence and another digest due the same minute are distinct.
+        queries = ((job, next_slot), ("other-digest", old_slot))
+        for name, tick in queries:
+            save(name, tick, "control", new_revision)
+        controls = tuple(read("SELECT count(*) FROM receiver WHERE job = ? AND slot = ?", query)[0][0]
+                         for query in queries)
+        writers = tuple(writer for (writer,) in read(
+            "SELECT writer FROM receiver WHERE job = ? AND slot = ? ORDER BY writer",
+            (job, old_slot)))
+        return missing, backfill_writes, old_writes, writers, controls
+
+
+def due_instant_demo():
+    """Exercise receiver keys, not whether a production cron emits both folds."""
+    first, second, tomorrow, retry = map(datetime.fromisoformat, (
+        "2026-11-01T01:00:00-07:00",
+        "2026-11-01T01:00:00-08:00",
+        "2026-11-02T01:00:00-08:00",
+        "2026-11-01T08:00:00+00:00",
+    ))
+    results = {}
+    for label, key in (
+        ("clock label", lambda time: time.strftime("%H:%M")),
+        ("local date and clock", lambda time: time.replace(tzinfo=None).isoformat()),
+        ("UTC instant", lambda time: time.astimezone(timezone.utc).isoformat()),
+    ):
+        with closing(sqlite3.connect(":memory:")) as db, db:
+            db.execute("CREATE TABLE seen(job TEXT, due TEXT, PRIMARY KEY(job, due))")
+            results[label] = tuple(db.execute(
+                "INSERT INTO seen VALUES (?, ?) ON CONFLICT(job, due) DO NOTHING",
+                ("digest", key(time)),
+            ).rowcount for time in (first, second, tomorrow, retry))
+    return results
+
+
+def main():
+    hourly = [(0, 60)]
+    sparse = hourly + [(220, 240)]  # 03:40: switch to every four hours
+    dense = hourly + [(220, 30)]    # 03:40: switch to every 30 minutes instead
+    cutoff = 225                  # 03:45
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE attempts(slot INTEGER, started INTEGER, succeeded INTEGER);
+            CREATE TABLE receiver(slot INTEGER, saved INTEGER);
+            INSERT INTO attempts VALUES (0, 2, 3), (120, 121, 122),
+                                        (120, 130, 131), (60, 185, 186);
+            INSERT INTO receiver VALUES (0, 3), (60, 186);
+        """)
+        assert db.execute("SELECT count(*) FROM attempts WHERE succeeded <= ?",
+                          (cutoff,)).fetchone() == (4,)
+        earlier = audit(db, slots(hourly, 170), 170)
+        assert earlier == [(0, 2, 1, 1), (60, None, 0, 0), (120, 121, 2, 0)]
+        historical = [(0, 2, 1, 1), (60, 185, 1, 1), (120, 121, 2, 0), (180, None, 0, 0)]
+        assert audit(db, slots(sparse, cutoff), cutoff) == historical
+        assert audit(db, slots(dense, cutoff), cutoff) == historical
+        backward_sparse = audit(db, slots([(0, sparse[-1][1])], cutoff), cutoff)
+        backward_dense = audit(db, slots([(0, dense[-1][1])], cutoff), cutoff)
+        assert backward_sparse == [(0, 2, 1, 1)]
+        assert [row for row in backward_dense if row not in historical] == [
+            (30, None, 0, 0), (90, None, 0, 0), (150, None, 0, 0), (210, None, 0, 0),
+        ]
+        assert slots(sparse, 315) == [0, 60, 120, 180, 240]
+        assert slots(dense, 315) == [0, 60, 120, 180, 240, 270, 300]
+        assert slots(hourly + [(120, 240)], 120) == [0, 60]  # exact change boundary
+
+        for label, rows in [("02:50, before the late run", earlier),
+                            ("03:45, historical schedule", historical),
+                            ("03:45, latest four-hour rule projected backward", backward_sparse),
+                            ("03:45, latest half-hour rule projected backward", backward_dense)]:
+            print(f"\n{label}\ndue    start  green  saved")
+            for tick, started, green, saved in rows:
+                print(f"{clock(tick):5}  {clock(started):5}  {green:5}  {saved:5}")
+        print("\nCutover controls at 05:15:")
+        for label, revisions in [("four-hour", sparse), ("half-hour", dense)]:
+            print(label, ", ".join(map(clock, slots(revisions, 315))))
+
+    print("\nWhich answers survive a missing file at 03:45?")
+    split_demo(slots(sparse, 315), cutoff)
+
+    print("\nTwo copies of 02:00 were due on the same platform:")
+    route_demo()
+
+    print("\nA different run: the report is on time but the receipt is imported late:")
+    receipt_visibility_demo()
+
+    print("\nBackfill after the four-hour cutover, original worker still pending:")
+    for identity, expected_copies in [("attempt", 2), ("revision", 2), ("slot", 1)]:
+        missing, backfill, original, writers, controls = backfill_trial(sparse, cutoff, identity)
+        assert missing == {120} and backfill == 1 and original == expected_copies - 1
+        assert len(writers) == expected_copies and controls == (1, 1)
+        print(f"  {identity:8} read missing {clock(min(missing))}; {len(writers)} saved: {', '.join(writers)}")
+
+    print("\nReceiver keys for two Pacific 01:00s, the next day, and a retry in UTC:")
+    outcomes = due_instant_demo()
+    assert outcomes == {
+        "clock label": (1, 0, 0, 1),
+        "local date and clock": (1, 0, 1, 1),
+        "UTC instant": (1, 1, 1, 0),
+    }, outcomes
+    for label, writes in outcomes.items():
+        print(f"  {label:20} {', '.join('saved' if n else 'ignored' for n in writes)}")
+
+
+if __name__ == "__main__":
+    main()
