@@ -1,6 +1,6 @@
 ---
 title: 'Which hours are missing?'
-description: 'In a local replay, a schedule edit hid two missing digests. A late receipt hid an on-time save from the audit.'
+description: 'In a local replay, a schedule edit hid two missing digests. An on-time copy looked missing until its receipt reached the audit.'
 pubDate: 'Nov 26 2026'
 ---
 
@@ -21,5 +21,7 @@ I had the replay expect two copies of the 02:00 report: one for the archive and 
 In a separate run the receiver saved the night-shift copy at 02:09, and I held back its receipt until a 02:14 import. At the 02:10 deadline the audit had no receipt. Once the receipt came in, the receiver's timestamp confirmed that the copy was on time. The import timestamp let me recover what the audit had known at 02:10. Before the import, I had a report to check on. Afterward there was nothing to resend.
 
 Even a fresh read of the receiver can leave a race. In the backfill test, I checked that 02:00 had no saved copy and wrote a backfill while the original worker was still running. The worker saved its copy afterward. The receiver kept both when it keyed them by attempt ID or schedule revision. It kept one when both writers used the job's stable ID and the original due instant. I would apply that key per destination when a job owes more than one copy. I'd also store the due instant in UTC: in the insert test, a key based on the local date and clock merged two different Pacific 01:00s on the fall-back day.
+
+But the backfill might have been rebuilt from newer data. I gave one copy a count of seven finished jobs and the other a count of eight. SQLite kept whichever arrived first. A repeat of that body and a report with a different count both inserted zero rows; reading the saved body told me which had happened. [Resend's API makes a similar distinction](https://resend.com/docs/dashboard/emails/idempotency-keys#possible-responses) by returning a conflict when a retained key is reused with a different payload. I'd save the original send body for retries and flag a disagreement instead of calling it a successful resend.
 
 For my next audit, I'd want each row to keep the hour and room that were promised, the deadline, when the receiver saved the copy, and when the audit first saw its receipt. Then I can tell the night shift what happened to their copy before deciding to send it again.

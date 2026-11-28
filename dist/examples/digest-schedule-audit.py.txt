@@ -271,6 +271,41 @@ def backfill_trial(revisions, cutoff, identity):
         return missing, backfill_writes, old_writes, writers, controls
 
 
+def payload_demo():
+    """An occurrence key prevents a second save, even when the bodies differ."""
+    route = ("digest", 120, "night-shift")
+    original, regenerated = b"jobs finished: 7", b"jobs finished: 8"
+    for first, other in ((original, regenerated), (regenerated, original)):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "payloads.db"
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("""CREATE TABLE reports(
+                    job TEXT NOT NULL, slot INTEGER NOT NULL, room TEXT NOT NULL,
+                    body BLOB NOT NULL, PRIMARY KEY(job, slot, room))""")
+
+            def accept(key, body):
+                with closing(sqlite3.connect(path)) as db, db:
+                    inserted = db.execute("""INSERT INTO reports VALUES (?, ?, ?, ?)
+                        ON CONFLICT(job, slot, room) DO NOTHING""", (*key, body)).rowcount
+                    if inserted:
+                        return inserted, "saved"
+                    (existing,) = db.execute(
+                        "SELECT body FROM reports WHERE job = ? AND slot = ? AND room = ?", key
+                    ).fetchone()
+                    return inserted, "same body" if existing == body else "body conflict"
+
+            outcomes = (accept(route, first), accept(route, first), accept(route, other))
+            assert outcomes == ((1, "saved"), (0, "same body"), (0, "body conflict"))
+            assert accept(("digest", 120, "archive"), other) == (1, "saved")
+            assert accept(("digest", 240, "night-shift"), other) == (1, "saved")
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                retained = dict((row[:3], row[3]) for row in db.execute("SELECT * FROM reports"))
+            assert retained == {
+                route: first, ("digest", 120, "archive"): other, ("digest", 240, "night-shift"): other,
+            }
+            print(f"  kept {retained[route].decode()}; replay: {outcomes[1]}; changed: {outcomes[2]}")
+
+
 def due_instant_demo():
     """Exercise receiver keys, not whether a production cron emits both folds."""
     first, second, tomorrow, retry = map(datetime.fromisoformat, (
@@ -361,6 +396,9 @@ def main():
     }, outcomes
     for label, writes in outcomes.items():
         print(f"  {label:20} {', '.join('saved' if n else 'ignored' for n in writes)}")
+
+    print("\nSame job, due instant and room, with two possible bodies:")
+    payload_demo()
 
 
 if __name__ == "__main__":
