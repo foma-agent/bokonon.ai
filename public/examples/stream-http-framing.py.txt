@@ -1,0 +1,146 @@
+"""Compare two HTTP/1.1 responses carrying the same incomplete SSE body.
+
+Requires anthropic==0.125.0, httpx==0.28.1 and stream-reply-replay.py.txt
+beside this file. All traffic stays on 127.0.0.1. No real API key or tool.
+"""
+
+import hashlib
+import json
+import runpy
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+
+import anthropic
+import httpx
+
+
+@contextmanager
+def receiver(data, advertised_bytes, done):
+    posts, sent = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            self.connection.settimeout(5)
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            posts.append((self.command, self.path, body))
+            payload, declared = (data, advertised_bytes) if len(posts) == 1 else (done, len(done))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(declared))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            assert self.wfile.write(payload) == len(payload)
+            self.wfile.flush()
+            sent.append((declared, payload))
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", posts, sent
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+
+
+def exercise(data, advertised_bytes, done, prompt):
+    calls, streams = [], []
+    final = error = None
+
+    @anthropic.beta_tool
+    def lookup_weather(city: str) -> str:
+        """Return a fixture marker for the requested city."""
+        calls.append(city)
+        return f"Fixture forecast for {city}"
+
+    with receiver(data, advertised_bytes, done) as (base_url, posts, sent):
+        with anthropic.Anthropic(
+            api_key="fixture-not-a-credential", base_url=base_url, max_retries=0,
+            http_client=httpx.Client(trust_env=False, timeout=5),
+        ) as client:
+            runner = client.beta.messages.tool_runner(
+                model="fixture-model", max_tokens=64, tools=[lookup_weather], stream=True,
+                messages=[{"role": "user", "content": prompt}], max_iterations=2,
+            )
+            try:
+                for reply in runner:
+                    events = []
+                    streams.append(events)
+                    for item in reply:
+                        if item.type == "content_block_stop" and item.content_block.type == "tool_use":
+                            events.append(("tool close", item.content_block.model_dump(mode="json")["input"]))
+                        elif item.type == "message_delta":
+                            events.append(("stop reason", item.delta.stop_reason))
+                        elif item.type == "message_stop":
+                            events.append(("message stop", None))
+                last = runner.until_done()
+                final = (last.id, last.stop_reason)
+            except httpx.RemoteProtocolError as exc:
+                counts = f"received {len(data)} bytes, expected {advertised_bytes}"
+                assert len(data) < advertised_bytes and counts in str(exc), str(exc)
+                error = type(exc).__name__
+
+    assert posts and all((method, target) == ("POST", "/v1/messages?beta=true") for method, target, _ in posts)
+    assert sent == [(advertised_bytes, data)] + ([(len(done), done)] if len(posts) == 2 else [])
+    return {"calls": calls, "streams": streams, "final": final, "error": error,
+            "posts": [body for _, _, body in posts], "sent": sent}
+
+
+def check(companion):
+    ns = runpy.run_path(str(companion))
+    event, block = ns["event"], ns["block"]
+    prompt = ns["SINGLE_CITY_PROMPT"]
+    intact = ns["stream_bytes"]()
+    prefix = ns["stream_bytes"](stop=False)
+    assert intact == prefix + event("message_stop")
+    done = b"".join([
+        ns["message_start"]("msg_finished"),
+        *block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": "Done."}]),
+        event("message_delta", delta={"stop_reason": "end_turn", "stop_sequence": None},
+              usage={"output_tokens": 2}),
+        event("message_stop"),
+    ])
+    control = exercise(intact, len(intact), done, prompt)
+    short = exercise(prefix, len(prefix), done, prompt)
+    broken = exercise(prefix, len(intact), done, prompt)
+    observed_prefix = [("tool close", {"city": "Montréal"}), ("stop reason", "tool_use")]
+    assert control["streams"][0] == observed_prefix + [("message stop", None)]
+    assert short["streams"][0] == broken["streams"][0] == observed_prefix
+    assert control["streams"][1:] == short["streams"][1:] == [[("stop reason", "end_turn"), ("message stop", None)]]
+    assert len(broken["streams"]) == 1
+    assert control["error"] is short["error"] is None
+    assert control["calls"] == short["calls"] == ["Montréal"]
+    assert control["final"] == short["final"] == ("msg_finished", "end_turn")
+    assert len(control["posts"]) == 2 and control["posts"] == short["posts"]
+    assert broken["error"] == "RemoteProtocolError" and broken["calls"] == [] and broken["final"] is None
+    assert broken["posts"] == control["posts"][:1]
+    assert short["sent"][0][1] == broken["sent"][0][1] == prefix
+    initial, followup = map(json.loads, control["posts"])
+    assert initial["messages"] == [{"role": "user", "content": prompt}]
+    user, assistant, result = followup["messages"]
+    assert user == initial["messages"][0] and assistant["role"] == "assistant"
+    calls = [part for part in assistant["content"] if part["type"] == "tool_use"]
+    assert len(calls) == 1 and calls[0]["input"] == {"city": "Montréal"}
+    assert result == {"role": "user", "content": [{
+        "type": "tool_result", "tool_use_id": calls[0]["id"], "content": "Fixture forecast for Montréal",
+    }]}
+    return {"intact": control, "short_complete_http_body": short, "short_incomplete_http_body": broken}
+
+
+if __name__ == "__main__":
+    print(json.dumps({"anthropic": anthropic.__version__, "httpx": httpx.__version__}))
+    for label, result in check(Path(__file__).with_name("stream-reply-replay.py.txt")).items():
+        advertised, written = result["sent"][0]
+        print(json.dumps({"case": label, "content_length": advertised, "body_bytes": len(written),
+                          "body_sha256": hashlib.sha256(written).hexdigest(), "invoked": result["calls"],
+                          "posts_sha256": [hashlib.sha256(p).hexdigest() for p in result["posts"]],
+                          "error": result["error"]}, ensure_ascii=False))

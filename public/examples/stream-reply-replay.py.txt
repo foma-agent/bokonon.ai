@@ -1,0 +1,479 @@
+"""Offline replay of synthetic Messages API events through the Python SDK.
+
+Tested with anthropic==0.125.0 and httpx==0.28.1. No real credentials, sockets,
+model inference, or weather lookup. The beta runner calls a pure local fixture.
+This is a behavioral replay, not a stream validator.
+"""
+
+import json
+from dataclasses import dataclass
+
+import anthropic
+import httpx
+
+
+MESSAGES_URL = "https://fixture.invalid/v1/messages"
+SINGLE_CITY_PROMPT = "Check the weather in Montréal."
+TWO_CITY_PROMPT = "Check the weather in Montréal and Québec."
+WEATHER_TOOL = {
+    "name": "lookup_weather",
+    "description": "Return the weather for one city.",
+    "input_schema": {
+        "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
+    },
+}
+
+
+def event(kind, **fields):
+    data = json.dumps({"type": kind, **fields}, ensure_ascii=False, separators=(",", ":"))
+    return f"event: {kind}\ndata: {data}\n\n".encode()
+
+
+def block(index, start, deltas):
+    return [
+        event("content_block_start", index=index, content_block=start),
+        *(event("content_block_delta", index=index, delta=delta) for delta in deltas),
+        event("content_block_stop", index=index),
+    ]
+
+
+def message_start(message_id):
+    return event("message_start", message={
+        "id": message_id, "type": "message", "role": "assistant",
+        "content": [], "model": "fixture-model", "stop_reason": None,
+        "stop_sequence": None, "usage": {"input_tokens": 12, "output_tokens": 1},
+    })
+
+
+def stream_bytes(city="Montréal", *, resegment=False, stop=True, two_cities=False):
+    text = ["I’ll check", " the forecast."] if resegment else ["I’ll check the forecast."]
+    if resegment:
+        args = ['{"city":', json.dumps(city, ensure_ascii=False), '}']
+    else:
+        args = ['{"city":"' + city[:4], city[4:] + '"}']
+    chunks = [
+        message_start("msg_fixture"),
+        *block(0, {"type": "thinking", "thinking": "", "signature": ""}, [
+            {"type": "thinking_delta", "thinking": "Use the requested city."},
+            {"type": "signature_delta", "signature": "fixture-placeholder"},
+        ]),
+        *block(1, {"type": "text", "text": ""}, [
+            {"type": "text_delta", "text": fragment} for fragment in text
+        ]),
+        *block(2, {"type": "tool_use", "id": "toolu_fixture", "name": "lookup_weather", "input": {}}, [
+            {"type": "input_json_delta", "partial_json": fragment} for fragment in args
+        ]),
+    ]
+    if two_cities:
+        chunks.extend(block(3, {
+            "type": "tool_use", "id": "toolu_second", "name": "lookup_weather", "input": {},
+        }, [{"type": "input_json_delta", "partial_json": '{"city":"Québec"}'}]))
+    chunks.append(event("message_delta", delta={"stop_reason": "tool_use", "stop_sequence": None},
+                        usage={"output_tokens": 20}))
+    return b"".join(chunks + ([event("message_stop")] if stop else []))
+
+
+class Wire(httpx.SyncByteStream):
+    def __init__(self, data, width, *, read_error=False):
+        self.data, self.width = data, width
+        self.read_error = read_error
+        self.sent = []
+
+    def __iter__(self):
+        for start in range(0, len(self.data), self.width):
+            chunk = self.data[start:start + self.width]
+            self.sent.append(chunk)
+            yield chunk
+        if self.read_error:
+            raise httpx.ReadError("fixture response read interrupted")
+
+
+@dataclass(frozen=True)
+class Observation:
+    text: str
+    snapshot: dict
+    events: tuple[str, ...]
+    byte_chunks: int
+    tool_calls: tuple[tuple[str, str, dict], ...]
+    tool_delta_after_stop: bool
+
+    @property
+    def tool_stop_inputs(self):
+        return tuple(args for _, _, args in self.tool_calls)
+
+    @property
+    def saw_stop(self):
+        return self.events[-1:] == ("message_stop",) and self.events.count("message_stop") == 1
+
+
+def replay(data, width, *, prompt=SINGLE_CITY_PROMPT):
+    requested = []
+    wire = Wire(data, width)
+
+    def respond(request):
+        body = json.loads(request.content)
+        assert body["messages"] == [{"role": "user", "content": prompt}]
+        assert body["tools"] == [WEATHER_TOOL]
+        requested.append((request.method, str(request.url), body["stream"]))
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=wire)
+
+    with anthropic.Anthropic(
+        api_key="fixture-not-a-credential", base_url="https://fixture.invalid", max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(respond), trust_env=False),
+    ) as client:
+        with client.messages.stream(
+            model="fixture-model", max_tokens=64, tools=[WEATHER_TOOL],
+            messages=[{"role": "user", "content": prompt}],
+        ) as response:
+            texts, names, tool_calls = [], [], []
+            closed_tools = set()
+            tool_delta_after_stop = False
+            for item in response:
+                names.append(item.type)
+                if item.type == "text":
+                    texts.append(item.text)
+                # Capture the tool's arguments before the SDK processes more deltas.
+                if item.type == "content_block_stop" and item.content_block.type == "tool_use":
+                    call = item.content_block.model_dump(mode="json")
+                    tool_calls.append((call["id"], call["name"], call["input"]))
+                    closed_tools.add(item.index)
+                if item.type == "content_block_delta" and item.index in closed_tools:
+                    tool_delta_after_stop = True
+            final = response.get_final_message().model_dump(mode="json")
+    assert requested == [("POST", MESSAGES_URL, True)], requested
+    assert b"".join(wire.sent) == data
+    assert all(0 < len(chunk) <= width for chunk in wire.sent)
+    return Observation("".join(texts), final, tuple(names), len(wire.sent),
+                       tuple(tool_calls), tool_delta_after_stop)
+
+
+def change_tool_close(original):
+    # Keep every argument byte and the terminal message event. Moving the
+    # tool close early even preserves every event-type count.
+    separator = b"\n\n"
+    frames = original.split(separator)
+    close = event("content_block_stop", index=2).removesuffix(separator)
+    position = frames.index(close)
+    assert frames.count(close) == 1
+    assert b'"type":"input_json_delta"' in frames[position - 1]
+    missing = separator.join(frames[:position] + frames[position + 1:])
+    early = separator.join(frames[:position - 1] + [close, frames[position - 1]] + frames[position + 1:])
+    return missing, early
+
+
+def main():
+    original = stream_bytes()
+    awkward = stream_bytes(resegment=True)
+    wrong = stream_bytes("Québec")
+    eof = stream_bytes(stop=False)
+    assert awkward != original and wrong != original
+    assert eof + event("message_stop") == original
+    missing, early = change_tool_close(original)
+
+    # label, wire, width, same bytes, same snapshot, message stopped,
+    # inputs at observed tool closure(s), tool delta after closure, parity
+    montreal = ({"city": "Montréal"},)
+    variants = [
+        ("reference", original, len(original), True, True, True, montreal, False, True),
+        ("one byte per chunk", original, 1, True, True, True, montreal, False, True),
+        ("different SSE deltas", awkward, len(awkward), False, True, True, montreal, False, True),
+        ("different tool city", wrong, len(wrong), False, False, True, ({"city": "Québec"},), False, False),
+        ("EOF before message_stop", eof, len(eof), False, True, False, montreal, False, False),
+        ("missing tool block close", missing, len(missing), False, True, True, (), False, False),
+        ("early tool block close", early, len(early), False, True, True, ({},), True, False),
+    ]
+    reference = replay(original, len(original))
+    assert reference.text == "I’ll check the forecast."
+    content = reference.snapshot["content"]
+    assert [part["type"] for part in content] == ["thinking", "text", "tool_use"]
+    assert content[0]["thinking"] == "Use the requested city."
+    assert content[0]["signature"] == "fixture-placeholder"
+    assert content[1]["text"] == reference.text
+    assert {key: content[2][key] for key in ("id", "name", "input")} == {
+        "id": "toolu_fixture", "name": "lookup_weather", "input": {"city": "Montréal"},
+    }
+    assert reference.snapshot["stop_reason"] == "tool_use"
+    assert reference.snapshot["usage"]["output_tokens"] == 20
+    assert reference.tool_stop_inputs == montreal
+    print(json.dumps({"anthropic": anthropic.__version__, "httpx": httpx.__version__}))
+    for label, data, width, bytes_match, snapshot_match, saw_stop, inputs, late_delta, parity in variants:
+        seen = replay(data, width)
+        assert seen.text == reference.text == seen.snapshot["content"][1]["text"], label
+        assert (data == original) == bytes_match, label
+        assert (seen.snapshot == reference.snapshot) == snapshot_match, label
+        assert seen.saw_stop == saw_stop, label
+        assert seen.tool_stop_inputs == inputs, label
+        assert seen.tool_delta_after_stop == late_delta, label
+        parity_pass = (
+            seen.snapshot == reference.snapshot and seen.saw_stop
+            and seen.tool_stop_inputs == reference.tool_stop_inputs and not seen.tool_delta_after_stop
+        )
+        assert parity_pass == parity, label
+        city = seen.snapshot["content"][2]["input"]["city"]
+        if label == "different tool city":
+            assert city == "Québec" and seen.events == reference.events
+            corrected = {**seen.snapshot, "content": [*seen.snapshot["content"][:2], {
+                **seen.snapshot["content"][2], "input": {"city": "Montréal"},
+            }]}
+            assert corrected == reference.snapshot
+        elif label == "different SSE deltas":
+            assert seen.events.count("text") == reference.events.count("text") + 1
+            assert seen.events.count("input_json") == reference.events.count("input_json") + 1
+        elif label == "EOF before message_stop":
+            assert seen.events + ("message_stop",) == reference.events
+        elif label == "missing tool block close":
+            assert seen.events.count("content_block_stop") == reference.events.count("content_block_stop") - 1
+        elif label == "early tool block close":
+            assert seen.events != reference.events and sorted(seen.events) == sorted(reference.events)
+        else:
+            assert seen.events == reference.events
+        print(json.dumps({
+            "variant": label, "same_bytes": data == original,
+            "same_prose": seen.text == reference.text, "same_snapshot": seen.snapshot == reference.snapshot,
+            "saw_message_stop": seen.saw_stop, "tool_city": city, "byte_chunks": seen.byte_chunks,
+            "text_deltas": seen.events.count("text"), "tool_deltas": seen.events.count("input_json"),
+            "tool_stop_inputs": seen.tool_stop_inputs, "tool_delta_after_stop": seen.tool_delta_after_stop,
+            "fixture_parity_pass": parity_pass,
+        }, ensure_ascii=False))
+
+
+def send_fixture_results(seen, completed, *, join_by_id):
+    # The runner is just a list of (call ID, fixture output) pairs. Its completion
+    # order does not have to match the order of calls in the reply.
+    call_ids = [call_id for call_id, _, _ in seen.tool_calls]
+    if join_by_id:
+        outputs = dict(completed)
+        assert len(outputs) == len(completed) == len(call_ids)
+        pairs = [(call_id, outputs[call_id]) for call_id in call_ids]
+    else:
+        # Deliberately wrong comparator: wait for all results, lose identity,
+        # then pair the original calls with results by list position.
+        pairs = list(zip(call_ids, (value for _, value in completed), strict=True))
+    results = [{"type": "tool_result", "tool_use_id": call_id, "content": value}
+               for call_id, value in pairs]
+    requests = []
+
+    def respond(request):
+        assert (request.method, str(request.url)) == ("POST", MESSAGES_URL)
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "id": "msg_followup", "type": "message", "role": "assistant",
+            "model": "fixture-model", "content": [{"type": "text", "text": "Done."}],
+            "stop_reason": "end_turn", "stop_sequence": None,
+            "usage": {"input_tokens": 22, "output_tokens": 2},
+        })
+
+    with anthropic.Anthropic(
+        api_key="fixture-not-a-credential", base_url="https://fixture.invalid", max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(respond), trust_env=False),
+    ) as client:
+        message = client.messages.create(model="fixture-model", max_tokens=64, tools=[WEATHER_TOOL], messages=[
+            {"role": "user", "content": TWO_CITY_PROMPT},
+            {"role": "assistant", "content": seen.snapshot["content"]},
+            {"role": "user", "content": results},
+        ])
+    assert message.stop_reason == "end_turn"
+    assert len(requests) == 1
+    body = requests[0]
+    assert body["messages"][:2] == [
+        {"role": "user", "content": TWO_CITY_PROMPT},
+        {"role": "assistant", "content": seen.snapshot["content"]},
+    ]
+    assert body["tools"] == [WEATHER_TOOL]
+    assert body["messages"][2]["role"] == "user"
+    return body
+
+
+def check_result_binding():
+    raw = stream_bytes(two_cities=True)
+    first = "toolu_fixture"
+    second = "toolu_second"
+    values = {"Montréal": "Montréal: 3°C", "Québec": "Québec: -2°C"}
+    expected_by_id = {first: "Montréal: 3°C", second: "Québec: -2°C"}
+    incorrect_by_id = {first: "Québec: -2°C", second: "Montréal: 3°C"}
+    reference = replay(raw, len(raw), prompt=TWO_CITY_PROMPT)
+    cases = [
+        ("calls finish in order, joined by ID", False, True, expected_by_id),
+        ("calls finish in order, joined by position", False, False, expected_by_id),
+        ("second finishes first, joined by ID", True, True, expected_by_id),
+        ("second finishes first, joined by position", True, False, incorrect_by_id),
+    ]
+    reference_request = None
+    for label, reverse, join_by_id, expected in cases:
+        seen = replay(raw, len(raw), prompt=TWO_CITY_PROMPT)
+        assert seen == reference and seen.saw_stop and not seen.tool_delta_after_stop
+        assert seen.tool_calls == (
+            (first, "lookup_weather", {"city": "Montréal"}),
+            (second, "lookup_weather", {"city": "Québec"}),
+        )
+        arrivals = [(call_id, values[args["city"]]) for call_id, _, args in seen.tool_calls]
+        if reverse:
+            arrivals.reverse()
+        request = send_fixture_results(seen, arrivals, join_by_id=join_by_id)
+        results = request["messages"][2]["content"]
+        assert len(results) == 2 and all(r["type"] == "tool_result" for r in results)
+        assert [r["tool_use_id"] for r in results] == [first, second]
+        bound = {r["tool_use_id"]: r["content"] for r in results}
+        assert bound == expected
+        if reference_request is None:
+            reference_request = request
+        should_match = join_by_id or not reverse
+        assert (request == reference_request) == should_match
+        assert (bound == expected_by_id) == should_match
+        print(json.dumps({"variant": label, "same_incoming_reply": seen == reference,
+                          "same_result_count_and_ids": True,
+                          "completion_order": [call_id for call_id, _ in arrivals],
+                          "results_by_call": bound, "same_followup_request": request == reference_request,
+                          "fixture_parity_pass": bound == expected_by_id}, ensure_ascii=False))
+
+
+@dataclass(frozen=True)
+class BetaObservation:
+    requests: tuple[bytes, ...]
+    steps: tuple[str, ...]
+    tool_stop_inputs: tuple[dict, ...]
+    invoked: tuple[str, ...]
+    message_stops: tuple[int, ...]
+    first_text: str
+    first_stop_reason: str | None
+    final: tuple[str, str | None] | None
+    error: str | None
+
+
+def replay_beta_runner(data, *, read_error=False):
+    requests, steps, close_inputs, invoked = [], [], [], []
+    stops, first_text = [], []
+    first_stop_reason = final = error = None
+    done = b"".join([
+        message_start("msg_finished"),
+        *block(0, {"type": "text", "text": ""}, [{"type": "text_delta", "text": "Done."}]),
+        event("message_delta", delta={"stop_reason": "end_turn", "stop_sequence": None},
+              usage={"output_tokens": 2}),
+        event("message_stop"),
+    ])
+    incoming = [Wire(data, 41, read_error=read_error), Wire(done, 41)]
+
+    @anthropic.beta_tool
+    def lookup_weather(city: str) -> str:
+        """Return a fixture marker for the requested city."""
+        steps.append("invoke")
+        invoked.append(city)
+        return f"Fixture forecast for {city}"
+
+    def respond(request):
+        assert (request.method, str(request.url)) == ("POST", MESSAGES_URL + "?beta=true")
+        assert len(requests) < 2
+        steps.append(f"request {len(requests) + 1}")
+        wire = incoming[len(requests)]
+        requests.append(request.content)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=wire)
+
+    with anthropic.Anthropic(
+        api_key="fixture-not-a-credential", base_url="https://fixture.invalid", max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(respond), trust_env=False),
+    ) as client:
+        runner = client.beta.messages.tool_runner(
+            model="fixture-model", max_tokens=64, tools=[lookup_weather], stream=True,
+            messages=[{"role": "user", "content": SINGLE_CITY_PROMPT}], max_iterations=2,
+        )
+        try:
+            for number, response in enumerate(runner, 1):
+                for item in response:
+                    if item.type == "content_block_stop" and item.content_block.type == "tool_use":
+                        close_inputs.append(item.content_block.model_dump(mode="json")["input"])
+                    if item.type == "message_stop":
+                        stops.append(number)
+                    if number == 1 and item.type == "text":
+                        first_text.append(item.text)
+                    if number == 1 and item.type == "message_delta":
+                        first_stop_reason = item.delta.stop_reason
+                steps.append(f"drained {number}")
+            last = runner.until_done()
+            final = (last.id, last.stop_reason)
+        except httpx.ReadError as exc:
+            assert str(exc) == "fixture response read interrupted"
+            steps.append("read error")
+            error = type(exc).__name__
+
+    consumed = [b"".join(wire.sent) for wire in incoming]
+    assert consumed == [data, done if len(requests) == 2 else b""]
+    initial = json.loads(requests[0])
+    assert initial["messages"] == [{"role": "user", "content": SINGLE_CITY_PROMPT}]
+    assert initial["stream"] is True
+    assert [tool["name"] for tool in initial["tools"]] == ["lookup_weather"]
+    if len(requests) == 2:
+        followup = json.loads(requests[1])
+        assert followup["stream"] is True and followup["tools"] == initial["tools"]
+        user, assistant, result = followup["messages"]
+        assert user == initial["messages"][0] and assistant["role"] == "assistant"
+        calls = [c for c in assistant["content"] if c["type"] == "tool_use"]
+        assert len(calls) == len(invoked) == 1
+        assert calls[0]["input"] == {"city": invoked[0]}
+        assert result == {"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": calls[0]["id"],
+            "content": f"Fixture forecast for {invoked[0]}",
+        }]}, result
+    return BetaObservation(tuple(requests), tuple(steps), tuple(close_inputs), tuple(invoked),
+                           tuple(stops), "".join(first_text), first_stop_reason, final, error)
+
+
+def check_dispatch_boundary():
+    original = stream_bytes()
+    missing, early = change_tool_close(original)
+    reference = None
+    complete_steps = ("request 1", "drained 1", "invoke", "request 2", "drained 2")
+    for label, wire, at_close, city in (
+        ("beta runner, intact", original, ({"city": "Montréal"},), "Montréal"),
+        ("beta runner, no tool close", missing, (), "Montréal"),
+        ("beta runner, early tool close", early, ({},), "Montréal"),
+        ("beta runner, changed city", stream_bytes("Québec"), ({"city": "Québec"},), "Québec"),
+    ):
+        case = replay_beta_runner(wire)
+        assert case.tool_stop_inputs == at_close and case.invoked == (city,), label
+        assert case.steps == complete_steps and case.message_stops == (1, 2), label
+        assert case.first_text == "I’ll check the forecast." and case.first_stop_reason == "tool_use", label
+        assert case.final == ("msg_finished", "end_turn") and case.error is None, label
+        followup = case.requests[1]
+        if reference is None:
+            reference = followup
+        assert (followup == reference) == (city == "Montréal"), label
+        print(json.dumps({"variant": label, "tool_stop_inputs": case.tool_stop_inputs,
+                          "actually_invoked_after_drain": case.invoked,
+                          "same_followup_bytes": followup == reference}, ensure_ascii=False))
+
+
+def check_transport_end():
+    intact = stream_bytes()
+    prefix = stream_bytes(stop=False)
+    assert prefix + event("message_stop") == intact
+    reference = replay_beta_runner(intact)
+    ended = replay_beta_runner(prefix)
+    broken = replay_beta_runner(prefix, read_error=True)
+    for case in (reference, ended, broken):
+        assert case.tool_stop_inputs == ({"city": "Montréal"},)
+        assert case.first_text == "I’ll check the forecast." and case.first_stop_reason == "tool_use"
+    assert reference.message_stops == (1, 2) and ended.message_stops == (2,) and broken.message_stops == ()
+    assert reference.steps == ended.steps == (
+        "request 1", "drained 1", "invoke", "request 2", "drained 2",
+    )
+    assert ended.final == reference.final == ("msg_finished", "end_turn")
+    assert ended.error is reference.error is None
+    assert ended.invoked == reference.invoked == ("Montréal",)
+    assert ended.requests == reference.requests and len(ended.requests) == 2
+    assert broken.steps == ("request 1", "read error")
+    assert broken.error == "ReadError" and broken.final is None and not broken.invoked
+    assert broken.requests == ended.requests[:1]
+    for label, case in (("beta runner, EOF before message_stop", ended),
+                        ("beta runner, read error at the same boundary", broken)):
+        followup_matches = None if len(case.requests) < 2 else case.requests[1] == reference.requests[1]
+        print(json.dumps({"variant": label, "first_tool_close": case.tool_stop_inputs,
+                          "message_stops": case.message_stops, "invoked": case.invoked,
+                          "requests": len(case.requests), "error": case.error,
+                          "same_followup_bytes": followup_matches}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+    check_result_binding()
+    check_dispatch_boundary()
+    check_transport_end()
